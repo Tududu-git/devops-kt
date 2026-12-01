@@ -61,65 +61,13 @@ timer.Elapsed += async (sender, EventArgs) =>
 {
     await Book.GTAsync(dataSource);
 };
+timer.Start();
 
 app.MapGet("/bookstore/books/all", async (NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
     try
     {
-        var cache = redis.GetDatabase();
-
-        var rows = new List<(int Id, int Price, string Author, string Name,int views)>();
-
-        await using (var cmd = db.CreateCommand(
-            "SELECT id, price, author, name, views FROM books"))
-        await using (var reader = await cmd.ExecuteReaderAsync())
-        {
-            while (await reader.ReadAsync())
-            {
-                rows.Add((
-                    reader.GetInt32(reader.GetOrdinal("id")),
-                    reader.GetInt32(reader.GetOrdinal("price")),
-                    reader.GetString(reader.GetOrdinal("author")),
-                    reader.GetString(reader.GetOrdinal("name")),
-                    reader.GetInt32(reader.GetOrdinal("views"))
-                ));
-            }
-        }
-
-        var books = new List<Book>();
-        foreach (var row in rows)
-        {
-            var cacheKey = $"book:textLink:{row.Id}";
-            var cachedName = await cache.StringGetAsync(cacheKey);
-
-            string link;
-
-            if (cachedName.HasValue)
-            {
-                link = cachedName.ToString();
-            }
-            else
-            {
-                await using var nameCmd = db.CreateCommand("SELECT textLink FROM books WHERE id = $1");
-                nameCmd.Parameters.AddWithValue(row.Id);
-
-                var result = await nameCmd.ExecuteScalarAsync();
-
-                if (result is not string dbLink)
-                    continue;
-
-                link = dbLink;
-
-                await cache.StringSetAsync(
-                    cacheKey,
-                    link,
-                    expiry: TimeSpan.FromMinutes(5));
-            }
-
-            books.Add(new Book(row.Name, row.Price, row.Author,link,row.views));
-        }
-
-        return Results.Ok(books);
+        return Results.Ok(await Book.GetBooksAsync(db,redis));
     }
     catch (Exception ex)
     {
@@ -127,140 +75,38 @@ app.MapGet("/bookstore/books/all", async (NpgsqlDataSource db, IConnectionMultip
     }
 });
  
+ 
 app.MapGet("/bookstore/books/search/price/{price}", async (int price, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
     try
     {
-        var cache = redis.GetDatabase();
-        var rows = new List<(int Id, int Price, string Author, string Name, int views)>();
-        await using var cmd = db.CreateCommand("SELECT id, price, author, name, views FROM books WHERE price = $1");
-        cmd.Parameters.AddWithValue(price);
-        await using var reader = await cmd.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
-        {
-            rows.Add((
-                reader.GetInt32(reader.GetOrdinal("id")),
-                reader.GetInt32(reader.GetOrdinal("price")),
-                reader.GetString(reader.GetOrdinal("author")),
-                reader.GetString(reader.GetOrdinal("name")),
-                reader.GetInt32(reader.GetOrdinal("views"))
-                   ));
-        }
-        var a = new List<Book>();
-        foreach (var row in rows)
-        {
-            var cacheKey = $"book:textLink:{row.Id}";
-            var cachedName = await cache.StringGetAsync(cacheKey);
-            string redisLink;
-            if (cachedName.HasValue)
-            {
-                redisLink = cachedName.ToString();
-            }
-            else
-            {
-                await using var nameCmd = db.CreateCommand("SELECT textLink FROM books WHERE id = $1");
-                nameCmd.Parameters.AddWithValue(row.Id);
-
-                var result = await nameCmd.ExecuteScalarAsync();
-
-                if (result is not string dbLink)
-                    continue;
-                redisLink = dbLink;
-                await cache.StringSetAsync(
-                    cacheKey,
-                    redisLink,
-                    expiry: TimeSpan.FromMinutes(5));
-            }
-            a.Add(new(row.Name, row.Price, row.Author,redisLink,row.views));
-        }
-        if (a.Count == 1)
-        {
-            int b = rows.Find(n => n.Name == a[0].Name).Id;
-            if (Book.Buruh.ContainsKey(b))
-            {
-                Book.Buruh[b] += 1;
-            }
-            else
-            {
-                Book.Buruh.Add(b, 1);
-            }
-        }
-        if (a.Count > 0)
-            return Results.Ok(a);
-        else
-            return Results.NotFound(new { message = $"книги с такой ценой нету" });
+        return Results.Ok(await Book.GetBooksAsync(db, redis,searchArg:price,searchType:"price"));
     }
     catch (Exception ex)
     {
-        return Results.Problem(ex.ToString());
+        return Results.BadRequest(ex);
     }
 });
 app.MapGet("/bookstore/books/search/author/{author}",async (string author, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
     try
     {
-        var cache = redis.GetDatabase();
-        var rows = new List<(int Id, int Price, string Author, string Name, int views)>();
-        await using var cmd = db.CreateCommand("SELECT id, price, author, name, views FROM books WHERE author = $1");
-        cmd.Parameters.AddWithValue(author);
-        await using var reader = await cmd.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
-        {
-            rows.Add((
-                     reader.GetInt32(reader.GetOrdinal("id")),
-                     reader.GetInt32(reader.GetOrdinal("price")),
-                     reader.GetString(reader.GetOrdinal("author")),
-                     reader.GetString(reader.GetOrdinal("name")),
-                     reader.GetInt32(reader.GetOrdinal("views"))
-                ));
-        }
-        var a = new List<Book>();
-        foreach (var row in rows)
-        {
-            var cacheKey = $"book:textLink:{row.Id}";
-            var cachedName = await cache.StringGetAsync(cacheKey);
-            string redisLink;
-            if (cachedName.HasValue)
-            {
-                redisLink = cachedName.ToString();
-            }
-            else
-            {
-                await using var nameCmd = db.CreateCommand("SELECT name FROM books WHERE id = $1");
-                nameCmd.Parameters.AddWithValue(row.Id);
-
-                var result = await nameCmd.ExecuteScalarAsync();
-
-                if (result is not string dbLink)
-                    continue;
-                redisLink = dbLink;
-                await cache.StringSetAsync(
-                    cacheKey,
-                    redisLink,
-                    expiry: TimeSpan.FromMinutes(5));
-            }
-            a.Add(new(row.Name, row.Price, row.Author,redisLink,row.views));
-        }
-        if (a.Count == 1)
-        {
-            int b = rows.Find(n => n.Name == a[0].Name).Id;
-            if (Book.Buruh.ContainsKey(b))
-            {
-                Book.Buruh[b] += 1;
-            }
-            else
-            {
-                Book.Buruh.Add(b, 1);
-            }
-        }
-        if (a.Count > 0)
-            return Results.Ok(a);
-        else
-            return Results.NotFound(new { message = $"книги с таким названием нету" });
+        return Results.Ok(await Book.GetBooksAsync(db, redis,searchArg:author,searchType:"author"));
     }
     catch (Exception ex)
     {
-        return Results.Problem(ex.ToString());
+        return Results.BadRequest(ex);
+    }
+});
+app.MapGet("/bookstore/books/search/name/{name}", async (string name, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
+{
+    try
+    {
+        return Results.Ok(Book.GetBooksAsync(db, redis, searchArg: name, searchType: "name"));
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(ex);
     }
 });
 app.MapPost("/bookstore/books/add", async (Book newBook, NpgsqlDataSource db) =>
@@ -329,7 +175,7 @@ try
     cmd.Parameters.AddWithValue(newBook.TextLink);
     cmd.Parameters.AddWithValue(ID);
     int affected = await cmd.ExecuteNonQueryAsync();
-    await cache.StringSetAsync(cacheKey, newBook.Name,expiry:TimeSpan.FromMinutes(5));
+    await cache.StringSetAsync(cacheKey, newBook.TextLink,expiry:TimeSpan.FromMinutes(5));
     if (affected == 0)
         return Results.NotFound(new { message = $"книги с id {ID} нету" });
     return Results.Ok(newBook);
@@ -341,6 +187,3 @@ try
     }
 });
 app.Run();
-
-
-
