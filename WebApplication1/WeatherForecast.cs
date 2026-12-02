@@ -20,7 +20,7 @@ namespace WebApplication1
 
     class Book
     {
-        public static Dictionary<int, int> Buruh = new Dictionary<int, int>();
+        public static Dictionary<string, int> Buruh = new Dictionary<string, int>();
         public string Name { get; set; }
 
         public int Price { get; set; }
@@ -115,6 +115,17 @@ namespace WebApplication1
                         cacheKey,
                         link,
                         expiry: TimeSpan.FromMinutes(5));
+                }
+                if(books.Count == 1) 
+                {
+                    if (Buruh.ContainsKey(books[0].Name)) 
+                    {
+                        Buruh[books[0].Name] += 1;
+                    }
+                    else 
+                    {
+                        Buruh.Add(books[0].Name, 1);
+                    }
                 }
 
                 books.Add(new Book(row.Name, row.Price, row.Author, link, row.views));
