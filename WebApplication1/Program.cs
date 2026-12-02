@@ -138,40 +138,56 @@ app.MapDelete("/bookstore/books/delete/{name}", async (string name, NpgsqlDataSo
         return Results.NotFound(new { message = $"книги с названием {name} нету" });
     return Results.Ok(new { deleted = affected });
 });
-app.MapPut("/bookstore/books/change/{ID}", async (Book newBook, int ID, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
+app.MapPut("/bookstore/books/change/{name}", async (Book newBook, string name, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
-var errors = new List<string>();
-if (string.IsNullOrWhiteSpace(newBook.Name))
-    errors.Add("название книги отсутствует");
-if (string.IsNullOrWhiteSpace(newBook.Author))
-    errors.Add("автор книги отсутствует");
-if (newBook.Price <= 0)
-    errors.Add("цена 0 или отрицательная");
-if (string.IsNullOrWhiteSpace(newBook.TextLink))
-    errors.Add("ссылка дерьмо");
+    var errors = new List<string>();
+    if (string.IsNullOrWhiteSpace(newBook.Name))
+        errors.Add("название книги отсутствует");
+    if (string.IsNullOrWhiteSpace(newBook.Author))
+        errors.Add("автор книги отсутствует");
+    if (newBook.Price <= 0)
+        errors.Add("цена 0 или отрицательная");
+    if (string.IsNullOrWhiteSpace(newBook.TextLink))
+        errors.Add("ссылка отсутствует");
 
-if (errors.Count > 0)
-    return Results.BadRequest(new { errors });
-try
-{
-        var cache = redis.GetDatabase();
-        var cacheKey = $"book:textLink:{ID}";
-        await using var cmd = db.CreateCommand("UPDATE Books SET name = $1, price = $2, author = $3, textLink = $4 WHERE id = $5;");
-    cmd.Parameters.AddWithValue(newBook.Name);
-    cmd.Parameters.AddWithValue(newBook.Price);
-    cmd.Parameters.AddWithValue(newBook.Author);
-    cmd.Parameters.AddWithValue(newBook.TextLink);
-    cmd.Parameters.AddWithValue(ID);
-    int affected = await cmd.ExecuteNonQueryAsync();
-    if (affected == 0)
-        return Results.NotFound(new { message = $"книги с id {ID} нету" });
-    await cache.StringSetAsync(cacheKey, newBook.TextLink, expiry: TimeSpan.FromMinutes(5));
-    return Results.Ok(newBook);
+    if (errors.Count > 0)
+        return Results.BadRequest(new { errors });
 
-    }
-    catch (Exception ex) 
+    try
     {
-        return Results.Problem(Convert.ToString(ex));
+        var ids = new List<int>();
+
+        await using (var cmd = db.CreateCommand(
+            "UPDATE books SET name = $1, price = $2, author = $3, textLink = $4 WHERE name = $5 RETURNING id"))
+        {
+            cmd.Parameters.AddWithValue(newBook.Name);
+            cmd.Parameters.AddWithValue(newBook.Price);
+            cmd.Parameters.AddWithValue(newBook.Author);
+            cmd.Parameters.AddWithValue(newBook.TextLink);
+            cmd.Parameters.AddWithValue(name);
+
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                ids.Add(reader.GetInt32(reader.GetOrdinal("id")));
+        }
+
+        if (ids.Count == 0)
+            return Results.NotFound(new { message = $"книги с названием {name} нет" });
+
+        var cache = redis.GetDatabase();
+        foreach (var id in ids)
+        {
+            await cache.StringSetAsync(
+                $"book:textLink:{id}",
+                newBook.TextLink,
+                expiry: TimeSpan.FromMinutes(5));
+        }
+
+        return Results.Ok(new { updated = ids.Count, book = newBook });
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(ex.Message);
     }
 });
 app.Run();
