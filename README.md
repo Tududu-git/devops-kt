@@ -30,22 +30,15 @@ curl -i http://localhost:8080/bookstore/books/search/price/321
 curl -i http://localhost:8080/bookstore/books/search/name/RedisTestBook
 ```
 
-### Получить ID и изменить книгу
-
-API не включает ID книги в ответ, поэтому для PUT-запроса получи его из PostgreSQL:
+### Изменить книгу по старому названию
 
 ```bash
-BOOK_ID=$(docker compose exec -T db psql -U postgres -d mydatabase -tA -c "SELECT id FROM books WHERE name = 'RedisTestBook' ORDER BY id DESC LIMIT 1;")
-echo "ID книги: $BOOK_ID"
-```
-
-Измени книгу, подставив найденный ID:
-
-```bash
-curl -i -X PUT "http://localhost:8080/bookstore/books/change/$BOOK_ID" \
+curl -i -X PUT http://localhost:8080/bookstore/books/change/RedisTestBook \
   -H 'Content-Type: application/json' \
   -d '{"name":"RedisTestBookUpdated","price":654,"author":"UpdatedAuthor","textLink":"https://example.com/updated"}'
 ```
+
+Если в базе есть несколько книг с названием `RedisTestBook`, этот запрос изменит их все.
 
 ### Получить все книги и найти по автору
 
