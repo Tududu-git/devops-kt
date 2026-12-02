@@ -1,9 +1,5 @@
 using Npgsql;
 using StackExchange.Redis;
-using System.ComponentModel;
-using System.Diagnostics.Metrics;
-using System.Reflection.Metadata.Ecma335;
-using System.Timers;
 
 namespace WebApplication1
 {
@@ -20,62 +16,108 @@ namespace WebApplication1
 
     class Book
     {
-        public static Dictionary<string, int> Buruh = new Dictionary<string, int>();
+        private static readonly object ViewsLock = new();
+        private static readonly Dictionary<int, int> PendingViews = new();
+
         public string Name { get; set; }
-
         public int Price { get; set; }
-
         public string Author { get; set; }
-
         public string TextLink { get; set; }
-
-        public int Vievs { get; set; }
+        public int Views { get; set; }
 
         public Book(string name, int price, string author, string textLink, int views)
         {
-            this.Name = name;
-            this.Price = price;
-            this.Author = author;
-            this.TextLink = textLink;
-            this.Vievs = views;
+            Name = name;
+            Price = price;
+            Author = author;
+            TextLink = textLink;
+            Views = views;
         }
-        public static async Task GTAsync(NpgsqlDataSource db)
-        {
-            foreach (var item in Buruh.ToArray())
-            {
-                await using var cmd = db.CreateCommand(
-                    "UPDATE books SET views = views + $1 WHERE id = $2");
-                cmd.Parameters.AddWithValue(item.Value);
-                cmd.Parameters.AddWithValue(item.Key);
-                await cmd.ExecuteNonQueryAsync();
-            }
-        }
-        public static async Task<List<Book>> GetBooksAsync(NpgsqlDataSource db, IConnectionMultiplexer redis, object? searchArg = null,string? searchType = null)
-        {
-            var cache = redis.GetDatabase();
 
-            var rows = new List<(int Id, int Price, string Author, string Name, int views)>();
-            string arg;
-            switch (searchType) 
+        private static void RecordView(int bookId)
+        {
+            lock (ViewsLock)
             {
-                case "name":
-                    arg = "SELECT id, price, author, name, views FROM books WHERE name = $1";
-                    break;
-                case "price":
-                    arg = "SELECT id, price, author, name, views FROM books WHERE price = $1";
-                    break;
-                case "author":
-                    arg = "SELECT id, price, author, name, views FROM books WHERE author = $1";
-                    break;
-                default:
-                    arg = "SELECT id, price, author, name, views FROM books";
-                    break;
+                PendingViews[bookId] = PendingViews.TryGetValue(bookId, out var count)
+                    ? count + 1
+                    : 1;
             }
-            await using var cmd = db.CreateCommand(arg);
-                if (searchType != null)
-                    cmd.Parameters.AddWithValue(searchArg.ToString());
-            await using var reader = await cmd.ExecuteReaderAsync();
+        }
+
+        public static async Task FlushViewsAsync(
+            NpgsqlDataSource dataSource,
+            CancellationToken cancellationToken)
+        {
+            KeyValuePair<int, int>[] snapshot;
+
+            lock (ViewsLock)
             {
+                snapshot = PendingViews.ToArray();
+                PendingViews.Clear();
+            }
+
+            if (snapshot.Length == 0)
+                return;
+
+            try
+            {
+                var ids = snapshot.Select(item => item.Key).ToArray();
+                var counts = snapshot.Select(item => item.Value).ToArray();
+
+                await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+                await using var cmd = connection.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE books AS b
+                    SET views = b.views + v.amount
+                    FROM unnest($1::integer[], $2::integer[]) AS v(id, amount)
+                    WHERE b.id = v.id
+                    """;
+                cmd.Parameters.AddWithValue(ids);
+                cmd.Parameters.AddWithValue(counts);
+                await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch
+            {
+                lock (ViewsLock)
+                {
+                    foreach (var item in snapshot)
+                    {
+                        PendingViews[item.Key] = PendingViews.TryGetValue(item.Key, out var current)
+                            ? current + item.Value
+                            : item.Value;
+                    }
+                }
+
+                throw;
+            }
+        }
+
+        public static async Task<List<Book>> GetBooksAsync(
+            NpgsqlDataSource dataSource,
+            IConnectionMultiplexer redis,
+            object? searchArg = null,
+            string? searchType = null)
+        {
+            var sql = searchType switch
+            {
+                null => "SELECT id, price, author, name, views FROM books",
+                "name" => "SELECT id, price, author, name, views FROM books WHERE name = $1",
+                "price" => "SELECT id, price, author, name, views FROM books WHERE price = $1",
+                "author" => "SELECT id, price, author, name, views FROM books WHERE author = $1",
+                _ => throw new ArgumentException("Неизвестный тип поиска", nameof(searchType))
+            };
+
+            if (searchType is not null && searchArg is null)
+                throw new ArgumentNullException(nameof(searchArg));
+
+            var rows = new List<(int Id, int Price, string Author, string Name, int Views)>();
+
+            await using (var cmd = dataSource.CreateCommand(sql))
+            {
+                if (searchType is not null)
+                    cmd.Parameters.AddWithValue(searchArg!);
+
+                await using var reader = await cmd.ExecuteReaderAsync();
                 while (await reader.ReadAsync())
                 {
                     rows.Add((
@@ -83,55 +125,87 @@ namespace WebApplication1
                         reader.GetInt32(reader.GetOrdinal("price")),
                         reader.GetString(reader.GetOrdinal("author")),
                         reader.GetString(reader.GetOrdinal("name")),
-                        reader.GetInt32(reader.GetOrdinal("views"))
-                    ));
+                        reader.GetInt32(reader.GetOrdinal("views"))));
                 }
             }
 
+            var cache = redis.GetDatabase();
             var books = new List<Book>();
+
             foreach (var row in rows)
             {
                 var cacheKey = $"book:textLink:{row.Id}";
-                var cachedName = await cache.StringGetAsync(cacheKey);
-
+                var cachedLink = await cache.StringGetAsync(cacheKey);
                 string link;
 
-                if (cachedName.HasValue)
+                if (cachedLink.HasValue)
                 {
-                    link = cachedName.ToString();
+                    link = cachedLink.ToString();
                 }
                 else
                 {
-                    await using var nameCmd = db.CreateCommand("SELECT textLink FROM books WHERE id = $1");
-                    nameCmd.Parameters.AddWithValue(row.Id);
+                    await using var linkCmd = dataSource.CreateCommand(
+                        "SELECT textLink FROM books WHERE id = $1");
+                    linkCmd.Parameters.AddWithValue(row.Id);
 
-                    var result = await nameCmd.ExecuteScalarAsync();
-                    if (result is not string dbLink)
+                    var result = await linkCmd.ExecuteScalarAsync();
+                    if (result is not string databaseLink)
                         continue;
 
-                    link = dbLink;
-
+                    link = databaseLink;
                     await cache.StringSetAsync(
                         cacheKey,
                         link,
                         expiry: TimeSpan.FromMinutes(5));
                 }
-                if(books.Count == 1) 
+
+                books.Add(new Book(row.Name, row.Price, row.Author, link, row.Views));
+                RecordView(row.Id);
+            }
+
+            return books;
+        }
+    }
+
+    public sealed class BookViewsFlushService : BackgroundService
+    {
+        private readonly NpgsqlDataSource _dataSource;
+        private readonly ILogger<BookViewsFlushService> _logger;
+
+        public BookViewsFlushService(
+            NpgsqlDataSource dataSource,
+            ILogger<BookViewsFlushService> logger)
+        {
+            _dataSource = dataSource;
+            _logger = logger;
+        }
+
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMinutes(10));
+
+            try
+            {
+                while (await timer.WaitForNextTickAsync(stoppingToken))
                 {
-                    if (Buruh.ContainsKey(books[0].Name)) 
+                    try
                     {
-                        Buruh[books[0].Name] += 1;
+                        await Book.FlushViewsAsync(_dataSource, stoppingToken);
                     }
-                    else 
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                     {
-                        Buruh.Add(books[0].Name, 1);
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Не удалось сохранить счётчики просмотров книг");
                     }
                 }
-
-                books.Add(new Book(row.Name, row.Price, row.Author, link, row.views));
             }
-            return books;
-
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // Нормальная остановка фоновой службы.
+            }
         }
     }
 }
