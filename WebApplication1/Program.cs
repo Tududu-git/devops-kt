@@ -1,12 +1,6 @@
-using Microsoft.AspNetCore.Mvc.Razor.Compilation;
-using Microsoft.AspNetCore.SignalR;
 using Npgsql;
 using StackExchange.Redis;
-using System.Security.Cryptography;
-using System.Text.Json;
-using System.Xml.Linq;
 using WebApplication1;
-using System.Timers;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -23,8 +17,7 @@ var redisConnection =
     ?? throw new InvalidOperationException("Redis:ConnectionString не задан");
 builder.Services.AddSingleton<IConnectionMultiplexer>(
     _ => ConnectionMultiplexer.Connect(redisConnection));
-
-ConnectionMultiplexer redis = await ConnectionMultiplexer.ConnectAsync("localhost:6379");
+builder.Services.AddHostedService<BookViewsFlushService>();
 
 var app = builder.Build();
 
@@ -36,9 +29,11 @@ const string initSql = """
         name      TEXT NOT NULL,
         price     INT  NOT NULL,
         author    TEXT NOT NULL,
-        textLink  TEXT NOT NULL,
-        views int default 0
+        textLink  TEXT NOT NULL DEFAULT '',
+        views     INT  NOT NULL DEFAULT 0
     );
+    ALTER TABLE books ADD COLUMN IF NOT EXISTS textLink TEXT NOT NULL DEFAULT '';
+    ALTER TABLE books ADD COLUMN IF NOT EXISTS views INT NOT NULL DEFAULT 0;
     """;
 
 for (var attempt = 1; ; attempt++)
@@ -56,13 +51,6 @@ for (var attempt = 1; ; attempt++)
     }
 }
 
-var timer = new System.Timers.Timer(600000);
-timer.Elapsed += async (sender, EventArgs) =>
-{
-    await Book.GTAsync(dataSource);
-};
-timer.Start();
-
 app.MapGet("/bookstore/books/all", async (NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
     try
@@ -71,7 +59,7 @@ app.MapGet("/bookstore/books/all", async (NpgsqlDataSource db, IConnectionMultip
     }
     catch (Exception ex)
     {
-        return Results.BadRequest(ex);
+        return Results.Problem(ex.Message);
     }
 });
  
@@ -84,7 +72,7 @@ app.MapGet("/bookstore/books/search/price/{price}", async (int price, NpgsqlData
     }
     catch (Exception ex)
     {
-        return Results.BadRequest(ex);
+        return Results.Problem(ex.Message);
     }
 });
 app.MapGet("/bookstore/books/search/author/{author}",async (string author, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
@@ -95,18 +83,18 @@ app.MapGet("/bookstore/books/search/author/{author}",async (string author, Npgsq
     }
     catch (Exception ex)
     {
-        return Results.BadRequest(ex);
+        return Results.Problem(ex.Message);
     }
 });
 app.MapGet("/bookstore/books/search/name/{name}", async (string name, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
     try
     {
-        return Results.Ok(Book.GetBooksAsync(db, redis, searchArg: name, searchType: "name"));
+        return Results.Ok(await Book.GetBooksAsync(db, redis, searchArg: name, searchType: "name"));
     }
     catch (Exception ex)
     {
-        return Results.BadRequest(ex);
+        return Results.Problem(ex.Message);
     }
 });
 app.MapPost("/bookstore/books/add", async (Book newBook, NpgsqlDataSource db) =>
@@ -175,9 +163,9 @@ try
     cmd.Parameters.AddWithValue(newBook.TextLink);
     cmd.Parameters.AddWithValue(ID);
     int affected = await cmd.ExecuteNonQueryAsync();
-    await cache.StringSetAsync(cacheKey, newBook.TextLink,expiry:TimeSpan.FromMinutes(5));
     if (affected == 0)
         return Results.NotFound(new { message = $"книги с id {ID} нету" });
+    await cache.StringSetAsync(cacheKey, newBook.TextLink, expiry: TimeSpan.FromMinutes(5));
     return Results.Ok(newBook);
 
     }
@@ -187,3 +175,4 @@ try
     }
 });
 app.Run();
+
