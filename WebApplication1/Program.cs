@@ -1,6 +1,7 @@
 using Npgsql;
 using StackExchange.Redis;
 using WebApplication1;
+using static WebApplication1.Book;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -17,11 +18,12 @@ var redisConnection =
     ?? throw new InvalidOperationException("Redis:ConnectionString не задан");
 builder.Services.AddSingleton<IConnectionMultiplexer>(
     _ => ConnectionMultiplexer.Connect(redisConnection));
-builder.Services.AddHostedService<BookViewsFlushService>();
+builder.Services.AddHostedService<ViewsCheckSerivise>();
 
 var app = builder.Build();
 
 var dataSource = app.Services.GetRequiredService<NpgsqlDataSource>();
+ViewsCheckSerivise.db = dataSource;
 
 const string initSql = """
     CREATE TABLE IF NOT EXISTS books (
@@ -80,7 +82,7 @@ app.MapGet("/bookstore/books/{id:int}", async (int id, NpgsqlDataSource db, ICon
 });
  
  
-app.MapGet("/bookstore/books/search/price/{price}", async (int price, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
+app.MapGet("/bookstore/books/search/price/{price:int}", async (int price, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
     try
     {
