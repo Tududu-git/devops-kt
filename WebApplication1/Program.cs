@@ -62,6 +62,22 @@ app.MapGet("/bookstore/books/all", async (NpgsqlDataSource db, IConnectionMultip
         return Results.Problem(ex.Message);
     }
 });
+
+app.MapGet("/bookstore/books/{id:int}", async (int id, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
+{
+    try
+    {
+        var books = await Book.GetBooksAsync(db, redis, searchArg: id, searchType: "id");
+        if (books.Count == 0)
+            return Results.NotFound(new { message = $"книги с id {id} нет" });
+
+        return Results.Ok(books[0]);
+    }
+    catch (Exception ex)
+    {
+        return Results.Problem(ex.Message);
+    }
+});
  
  
 app.MapGet("/bookstore/books/search/price/{price}", async (int price, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
@@ -115,28 +131,85 @@ app.MapPost("/bookstore/books/add", async (Book newBook, NpgsqlDataSource db) =>
     try
     {
         await using var cmd = db.CreateCommand(
-            "INSERT INTO books (name, price, author, textLink) VALUES ($1, $2, $3, $4)");
+            "INSERT INTO books (name, price, author, textLink) VALUES ($1, $2, $3, $4) RETURNING id");
         cmd.Parameters.AddWithValue(newBook.Name);
         cmd.Parameters.AddWithValue(newBook.Price);
         cmd.Parameters.AddWithValue(newBook.Author);
         cmd.Parameters.AddWithValue(newBook.TextLink);
-        await cmd.ExecuteNonQueryAsync();
+        var id = (int)(await cmd.ExecuteScalarAsync())!;
+        newBook.Id = id;
 
-        return Results.Created($"/bookstore/books/search/name/{newBook.Name}", newBook);
+        return Results.Created($"/bookstore/books/{id}", newBook);
     }
     catch (Exception ex)
     {
         return Results.Problem(Convert.ToString(ex));
     }
 });
-app.MapDelete("/bookstore/books/delete/{name}", async (string name, NpgsqlDataSource db) =>
+app.MapDelete("/bookstore/books/delete/{name}", async (string name, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
-    await using var cmd = db.CreateCommand("DELETE FROM books WHERE name = $1");
-    cmd.Parameters.AddWithValue(name);
-    int affected = await cmd.ExecuteNonQueryAsync();
-    if (affected == 0)
+    var ids = new List<int>();
+    await using (var cmd = db.CreateCommand("DELETE FROM books WHERE name = $1 RETURNING id"))
+    {
+        cmd.Parameters.AddWithValue(name);
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            ids.Add(reader.GetInt32(reader.GetOrdinal("id")));
+    }
+
+    if (ids.Count == 0)
         return Results.NotFound(new { message = $"книги с названием {name} нету" });
-    return Results.Ok(new { deleted = affected });
+
+    var cache = redis.GetDatabase();
+    foreach (var id in ids)
+        await cache.KeyDeleteAsync($"book:textLink:{id}");
+
+    return Results.Ok(new { deleted = ids.Count });
+});
+
+app.MapDelete("/bookstore/books/delete/id/{id:int}", async (int id, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
+{
+    await using var cmd = db.CreateCommand("DELETE FROM books WHERE id = $1");
+    cmd.Parameters.AddWithValue(id);
+    var affected = await cmd.ExecuteNonQueryAsync();
+
+    if (affected == 0)
+        return Results.NotFound(new { message = $"книги с id {id} нет" });
+
+    await redis.GetDatabase().KeyDeleteAsync($"book:textLink:{id}");
+    return Results.Ok(new { deleted = affected, id });
+});
+
+app.MapPut("/bookstore/books/change/id/{id:int}", async (int id, Book newBook, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
+{
+    var errors = new List<string>();
+    if (string.IsNullOrWhiteSpace(newBook.Name)) errors.Add("название книги отсутствует");
+    if (string.IsNullOrWhiteSpace(newBook.Author)) errors.Add("автор книги отсутствует");
+    if (newBook.Price <= 0) errors.Add("цена 0 или отрицательная");
+    if (string.IsNullOrWhiteSpace(newBook.TextLink)) errors.Add("ссылка отсутствует");
+
+    if (errors.Count > 0)
+        return Results.BadRequest(new { errors });
+
+    await using var cmd = db.CreateCommand(
+        "UPDATE books SET name = $1, price = $2, author = $3, textLink = $4 WHERE id = $5");
+    cmd.Parameters.AddWithValue(newBook.Name);
+    cmd.Parameters.AddWithValue(newBook.Price);
+    cmd.Parameters.AddWithValue(newBook.Author);
+    cmd.Parameters.AddWithValue(newBook.TextLink);
+    cmd.Parameters.AddWithValue(id);
+
+    var affected = await cmd.ExecuteNonQueryAsync();
+    if (affected == 0)
+        return Results.NotFound(new { message = $"книги с id {id} нет" });
+
+    await redis.GetDatabase().StringSetAsync(
+        $"book:textLink:{id}",
+        newBook.TextLink,
+        expiry: TimeSpan.FromMinutes(5));
+
+    newBook.Id = id;
+    return Results.Ok(newBook);
 });
 app.MapPut("/bookstore/books/change/{name}", async (Book newBook, string name, NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
@@ -183,7 +256,15 @@ app.MapPut("/bookstore/books/change/{name}", async (Book newBook, string name, N
                 expiry: TimeSpan.FromMinutes(5));
         }
 
-        return Results.Ok(new { updated = ids.Count, book = newBook });
+        return Results.Ok(new
+        {
+            updated = ids.Count,
+            ids,
+            name = newBook.Name,
+            newBook.Price,
+            newBook.Author,
+            newBook.TextLink
+        });
     }
     catch (Exception ex)
     {
