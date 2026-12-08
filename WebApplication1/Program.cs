@@ -115,7 +115,7 @@ app.MapGet("/bookstore/books/search/name/{name}", async (string name, NpgsqlData
         return Results.Problem(ex.Message);
     }
 });
-app.MapPost("/bookstore/books/add", async (Book newBook, NpgsqlDataSource db) =>
+app.MapPost("/bookstore/books/add", async (NewBook newBook, NpgsqlDataSource db) =>
 {
     var errors = new List<string>();
     if (string.IsNullOrWhiteSpace(newBook.Name))
@@ -139,9 +139,9 @@ app.MapPost("/bookstore/books/add", async (Book newBook, NpgsqlDataSource db) =>
         cmd.Parameters.AddWithValue(newBook.Author);
         cmd.Parameters.AddWithValue(newBook.TextLink);
         var id = (int)(await cmd.ExecuteScalarAsync())!;
-        newBook.Id = id;
+        
 
-        return Results.Created($"/bookstore/books/{id}", newBook);
+        return Results.Created($"/bookstore/books/{id}", new Book(id,newBook.Name,newBook.Price,newBook.Author,newBook.TextLink,newBook.Views));
     }
     catch (Exception ex)
     {

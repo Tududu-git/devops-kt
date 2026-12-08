@@ -13,27 +13,33 @@ namespace WebApplication1
 
         public string? Summary { get; set; }
     }
-
-    class Book
+    class NewBook 
     {
-        private static readonly object ViewsLock = new();
-        public static readonly Dictionary<int, int> PendingViews = new();
-
-        public int Id { get; set; }
         public string Name { get; set; }
         public int Price { get; set; }
         public string Author { get; set; }
         public string TextLink { get; set; }
         public int Views { get; set; }
-
-        public Book(int id, string name, int price, string author, string textLink, int views)
+        public NewBook(string name, int price, string author, string textLink, int views)
         {
-            Id = id;
             Name = name;
             Price = price;
             Author = author;
             TextLink = textLink;
             Views = views;
+        }
+    }
+    class Book : NewBook
+    {
+        private static readonly object ViewsLock = new();
+        public static readonly Dictionary<int, int> PendingViews = new();
+
+        public int Id { get; set; }
+
+        public Book(int id, string name, int price, string author, string textLink, int views)
+            : base(name, price, author, textLink, views)
+        {
+            Id = id;
         }
 
         public static async Task<List<Book>> GetBooksAsync(
@@ -92,7 +98,6 @@ namespace WebApplication1
                     await using var linkCmd = dataSource.CreateCommand(
                         "SELECT textLink FROM books WHERE id = $1");
                     linkCmd.Parameters.AddWithValue(row.Id);
-
                     var result = await linkCmd.ExecuteScalarAsync();
                     if (result is not string databaseLink)
                         continue;
