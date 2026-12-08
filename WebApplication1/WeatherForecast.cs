@@ -1,6 +1,5 @@
 using Npgsql;
 using StackExchange.Redis;
-using System.Timers;
 
 namespace WebApplication1
 {
@@ -120,18 +119,18 @@ namespace WebApplication1
                         Book.PendingViews.Add(books[0].Id, 1);
                     }
                 }
-
             }
             return books;
         }
+
         public class ViewsCheckSerivise : BackgroundService
         {
-            public static NpgsqlDataSource db;
+            public static NpgsqlDataSource db = null!;
 
-            protected override async Task ExecuteAsync(CancellationToken cancellationToken)
+            protected override async Task ExecuteAsync(CancellationToken stoppingToken)
             {
                 using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5));
-                while (await timer.WaitForNextTickAsync(cancellationToken)) 
+                while (await timer.WaitForNextTickAsync(stoppingToken))
                 {
                     Dictionary<int, int> pendingViews;
                     lock (Book.ViewsLock)
@@ -149,7 +148,7 @@ namespace WebApplication1
                             await cmd.ExecuteNonQueryAsync();
                         }
                     }
-                    catch (PostgresException ex)
+                    catch (PostgresException)
                     {
                         continue;
                     }
