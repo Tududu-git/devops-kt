@@ -1,5 +1,6 @@
 using Npgsql;
 using StackExchange.Redis;
+using System.Timers;
 
 namespace WebApplication1
 {
@@ -17,7 +18,7 @@ namespace WebApplication1
     class Book
     {
         private static readonly object ViewsLock = new();
-        private static readonly Dictionary<int, int> PendingViews = new();
+        public static readonly Dictionary<int, int> PendingViews = new();
 
         public int Id { get; set; }
         public string Name { get; set; }
@@ -34,64 +35,6 @@ namespace WebApplication1
             Author = author;
             TextLink = textLink;
             Views = views;
-        }
-
-        private static void RecordView(int bookId)
-        {
-            lock (ViewsLock)
-            {
-                PendingViews[bookId] = PendingViews.TryGetValue(bookId, out var count)
-                    ? count + 1
-                    : 1;
-            }
-        }
-
-        public static async Task FlushViewsAsync(
-            NpgsqlDataSource dataSource,
-            CancellationToken cancellationToken)
-        {
-            KeyValuePair<int, int>[] snapshot;
-
-            lock (ViewsLock)
-            {
-                snapshot = PendingViews.ToArray();
-                PendingViews.Clear();
-            }
-
-            if (snapshot.Length == 0)
-                return;
-
-            try
-            {
-                var ids = snapshot.Select(item => item.Key).ToArray();
-                var counts = snapshot.Select(item => item.Value).ToArray();
-
-                await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
-                await using var cmd = connection.CreateCommand();
-                cmd.CommandText = """
-                    UPDATE books AS b
-                    SET views = b.views + v.amount
-                    FROM unnest($1::integer[], $2::integer[]) AS v(id, amount)
-                    WHERE b.id = v.id
-                    """;
-                cmd.Parameters.AddWithValue(ids);
-                cmd.Parameters.AddWithValue(counts);
-                await cmd.ExecuteNonQueryAsync(cancellationToken);
-            }
-            catch
-            {
-                lock (ViewsLock)
-                {
-                    foreach (var item in snapshot)
-                    {
-                        PendingViews[item.Key] = PendingViews.TryGetValue(item.Key, out var current)
-                            ? current + item.Value
-                            : item.Value;
-                    }
-                }
-
-                throw;
-            }
         }
 
         public static async Task<List<Book>> GetBooksAsync(
@@ -163,51 +106,54 @@ namespace WebApplication1
                 }
 
                 books.Add(new Book(row.Id, row.Name, row.Price, row.Author, link, row.Views));
-                RecordView(row.Id);
             }
-
-            return books;
-        }
-    }
-
-    public sealed class BookViewsFlushService : BackgroundService
-    {
-        private readonly NpgsqlDataSource _dataSource;
-        private readonly ILogger<BookViewsFlushService> _logger;
-
-        public BookViewsFlushService(
-            NpgsqlDataSource dataSource,
-            ILogger<BookViewsFlushService> logger)
-        {
-            _dataSource = dataSource;
-            _logger = logger;
-        }
-
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-        {
-            using var timer = new PeriodicTimer(TimeSpan.FromMinutes(10));
-
-            try
+            if (books.Count == 1)
             {
-                while (await timer.WaitForNextTickAsync(stoppingToken))
+                lock (Book.ViewsLock)
                 {
-                    try
+                    if (Book.PendingViews.ContainsKey(books[0].Id))
                     {
-                        await Book.FlushViewsAsync(_dataSource, stoppingToken);
+                        Book.PendingViews[books[0].Id] += 1;
                     }
-                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                    else
                     {
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Не удалось сохранить счётчики просмотров книг");
+                        Book.PendingViews.Add(books[0].Id, 1);
                     }
                 }
+
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            return books;
+        }
+        public class ViewsCheckSerivise : BackgroundService
+        {
+            public static NpgsqlDataSource db;
+
+            protected override async Task ExecuteAsync(CancellationToken cancellationToken)
             {
-                // Нормальная остановка фоновой службы.
+                using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5));
+                while (await timer.WaitForNextTickAsync(cancellationToken)) 
+                {
+                    Dictionary<int, int> pendingViews;
+                    lock (Book.ViewsLock)
+                    {
+                        pendingViews = new Dictionary<int, int>(Book.PendingViews);
+                        Book.PendingViews.Clear();
+                    }
+                    try
+                    {
+                        foreach (KeyValuePair<int, int> item in pendingViews)
+                        {
+                            await using var cmd = db.CreateCommand("UPDATE books SET views = views + $1 WHERE id = $2");
+                            cmd.Parameters.AddWithValue(item.Value);
+                            cmd.Parameters.AddWithValue(item.Key);
+                            await cmd.ExecuteNonQueryAsync();
+                        }
+                    }
+                    catch (PostgresException ex)
+                    {
+                        continue;
+                    }
+                }
             }
         }
     }
