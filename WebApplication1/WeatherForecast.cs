@@ -19,14 +19,16 @@ namespace WebApplication1
         private static readonly object ViewsLock = new();
         private static readonly Dictionary<int, int> PendingViews = new();
 
+        public int Id { get; set; }
         public string Name { get; set; }
         public int Price { get; set; }
         public string Author { get; set; }
         public string TextLink { get; set; }
         public int Views { get; set; }
 
-        public Book(string name, int price, string author, string textLink, int views)
+        public Book(int id, string name, int price, string author, string textLink, int views)
         {
+            Id = id;
             Name = name;
             Price = price;
             Author = author;
@@ -101,6 +103,7 @@ namespace WebApplication1
             var sql = searchType switch
             {
                 null => "SELECT id, price, author, name, views FROM books",
+                "id" => "SELECT id, price, author, name, views FROM books WHERE id = $1",
                 "name" => "SELECT id, price, author, name, views FROM books WHERE name = $1",
                 "price" => "SELECT id, price, author, name, views FROM books WHERE price = $1",
                 "author" => "SELECT id, price, author, name, views FROM books WHERE author = $1",
@@ -159,7 +162,7 @@ namespace WebApplication1
                         expiry: TimeSpan.FromMinutes(5));
                 }
 
-                books.Add(new Book(row.Name, row.Price, row.Author, link, row.Views));
+                books.Add(new Book(row.Id, row.Name, row.Price, row.Author, link, row.Views));
                 RecordView(row.Id);
             }
 
