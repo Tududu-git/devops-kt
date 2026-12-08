@@ -23,6 +23,18 @@ curl -i -X POST http://localhost:8080/bookstore/books/add \
   -d '{"name":"RedisTestBook","price":321,"author":"TestAuthor","textLink":"https://example.com/book"}'
 ```
 
+В ответе API вернёт созданную книгу вместе с автоматически назначенным `id`. Скопируй этот ID и подставь его вместо `123` в командах ниже:
+
+```bash
+BOOK_ID=123
+```
+
+### Получить книгу по ID
+
+```bash
+curl -i "http://localhost:8080/bookstore/books/$BOOK_ID"
+```
+
 ### Найти по цене и названию
 
 ```bash
@@ -30,7 +42,17 @@ curl -i http://localhost:8080/bookstore/books/search/price/321
 curl -i http://localhost:8080/bookstore/books/search/name/RedisTestBook
 ```
 
-### Изменить книгу по старому названию
+### Изменить книгу
+
+Основной вариант — изменить книгу по ID:
+
+```bash
+curl -i -X PUT "http://localhost:8080/bookstore/books/change/id/$BOOK_ID" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"RedisTestBookUpdated","price":654,"author":"UpdatedAuthor","textLink":"https://example.com/updated"}'
+```
+
+Также можно изменить все книги с указанным старым названием:
 
 ```bash
 curl -i -X PUT http://localhost:8080/bookstore/books/change/RedisTestBook \
@@ -49,7 +71,13 @@ curl -i http://localhost:8080/bookstore/books/search/author/UpdatedAuthor
 
 ### Удалить тестовую книгу
 
-Маршрут удаления принимает название, поэтому после изменения укажи новое название:
+Удалить книгу по ID:
+
+```bash
+curl -i -X DELETE "http://localhost:8080/bookstore/books/delete/id/$BOOK_ID"
+```
+
+Также доступно удаление по названию. После изменения укажи новое название:
 
 ```bash
 curl -i -X DELETE http://localhost:8080/bookstore/books/delete/RedisTestBookUpdated
