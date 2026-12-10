@@ -2,6 +2,7 @@ using Npgsql;
 using StackExchange.Redis;
 using WebApplication1;
 using static WebApplication1.Book;
+using System.Net.Http;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -26,6 +27,20 @@ var dataSource = app.Services.GetRequiredService<NpgsqlDataSource>();
 ViewsCheckSerivise.db = dataSource;
 
 const string initSql = """
+    CREATE TABLE IF NOT EXISTS users (
+        login     TEXT PRIMARY KEY,
+        password  TEXT NOT NULL,
+        favorite  INTEGER[] NOT NULL DEFAULT ARRAY[]::INTEGER[]
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_login TEXT NOT NULL REFERENCES users(login) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMPTZ NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_login ON sessions(user_login);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
     CREATE TABLE IF NOT EXISTS books (
         id        SERIAL PRIMARY KEY,
         name      TEXT NOT NULL,
@@ -52,6 +67,43 @@ for (var attempt = 1; ; attempt++)
         await Task.Delay(2000);
     }
 }
+
+var redis = app.Services.GetRequiredService<IConnectionMultiplexer>();
+
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/bookstore/books"))
+    {
+        var login = await ValidateSessionAsync(context, dataSource, redis, context.RequestAborted);
+        if (login is null)
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            await context.Response.WriteAsJsonAsync(
+                new { message = "Неверная или истёкшая сессия." },
+                context.RequestAborted);
+            return;
+        }
+
+        context.Items["UserLogin"] = login;
+    }
+
+    await next();
+});
+
+app.MapGet("/auth/session/validate", async (
+    HttpContext context,
+    NpgsqlDataSource db,
+    IConnectionMultiplexer sessionRedis,
+    CancellationToken cancellationToken) =>
+{
+    var login = await ValidateSessionAsync(context, db, sessionRedis, cancellationToken);
+    if (login is null)
+        return Results.Json(
+            new { valid = false, message = "Неверная или истёкшая сессия." },
+            statusCode: StatusCodes.Status401Unauthorized);
+
+    return Results.Ok(new { valid = true, login });
+});
 
 app.MapGet("/bookstore/books/all", async (NpgsqlDataSource db, IConnectionMultiplexer redis) =>
 {
@@ -274,4 +326,33 @@ app.MapPut("/bookstore/books/change/{name}", async (Book newBook, string name, N
     }
 });
 app.Run();
+
+static async Task<string?> ValidateSessionAsync(
+    HttpContext context,
+    NpgsqlDataSource db,
+    IConnectionMultiplexer redis,
+    CancellationToken cancellationToken)
+{
+    if (!Guid.TryParse(context.Request.Cookies["session_id"], out var sessionId))
+        return null;
+
+    string? login;
+    await using (var command = db.CreateCommand("""
+        SELECT user_login
+        FROM sessions
+        WHERE session_id = $1 AND expires_at > CURRENT_TIMESTAMP;
+        """))
+    {
+        command.Parameters.AddWithValue(sessionId);
+        login = (string?)await command.ExecuteScalarAsync(cancellationToken);
+    }
+
+    if (login is null)
+        return null;
+
+    var sessionIsCached = await redis.GetDatabase().SetContainsAsync(
+        $"user:{login}:sessions",
+        sessionId.ToString("D"));
+    return sessionIsCached ? login : null;
+}
 
